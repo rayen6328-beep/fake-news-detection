@@ -2,8 +2,10 @@
 __pycache__/
 *.pyc
 
-# Trained models: large and re-creatable with src/transformer.py
-models/
+# Trained models are re-creatable with src/transformer.py.
+# Only the default model for predict.py is kept, so it works right after cloning.
+models/*
+!models/random_seed42.pt
 
 # Log of the last run
 run_log.txt

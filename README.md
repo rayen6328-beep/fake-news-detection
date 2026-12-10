@@ -59,7 +59,8 @@ python src/explain.py --transformer-dir models
 
 In a hurry? Add `--quick` to either command for a fast, rougher trial run.
 
-**Step 3: try your own headline:**
+**Step 3: try your own headline.** A trained model (`models/random_seed42.pt`) is included in the
+repository, so this works right after the setup, without training first:
 
 ```powershell
 python src/predict.py "BREAKING: Celebrity couple secretly split"
