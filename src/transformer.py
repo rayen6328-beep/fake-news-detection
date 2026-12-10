@@ -1,15 +1,6 @@
-"""Fake news detection on FakeNewsNet headlines with a small Transformer.
+"""Train a transformer on FakeNewsNet headlines (+ tf-idf baseline).
 
-Experiments:
-    random   - stratified random split
-    grouped  - split by news website (no website in both train and test)
-    masked   - random split, 25% of words replaced by [MASK] during training
-    cross    - train on one dataset, test on the other (gossipcop <-> politifact)
-
-A TF-IDF + logistic regression baseline is trained on the same splits.
-
-Usage:
-    python src/transformer.py --experiments random grouped masked cross --seeds 42 43 44 --save-model models
+python src/transformer.py --experiments random grouped masked cross --seeds 42 43 44 --save-model models
 """
 from __future__ import annotations
 
@@ -59,7 +50,7 @@ def safe_name(text: str) -> str:
 # ---------------------------------------------------------------- data
 
 def fix_mojibake(text: str) -> str:
-    # some titles were saved with the wrong encoding, e.g. "â€™" instead of "’"
+    # fixes titles like "â€™" (wrong encoding)
     if "â" in text or "Ã" in text:
         try:
             return text.encode("cp1252").decode("utf-8")
@@ -70,13 +61,12 @@ def fix_mojibake(text: str) -> str:
 
 def website_of(url, row_id: str) -> str:
     if not isinstance(url, str) or not url.strip():
-        return f"unknown:{row_id}"  # no url -> own group
+        return f"unknown:{row_id}"
     host = re.sub(r"^[a-z]+://", "", url.strip().lower()).split("/")[0]
     return host.removeprefix("www.") or f"unknown:{row_id}"
 
 
 def load_fakenewsnet(data_dir: Path) -> pd.DataFrame:
-    """Load the 4 FakeNewsNet csv files into one cleaned dataframe (label 1 = fake)."""
     parts = []
     for dataset in DATASETS:
         for kind, label in (("fake", 1), ("real", 0)):
@@ -91,7 +81,7 @@ def load_fakenewsnet(data_dir: Path) -> pd.DataFrame:
     df["text"] = df["title"].fillna("").map(fix_mojibake).str.replace(r"\s+", " ", regex=True).str.strip()
     df = df[df["text"].str.len() > 0]
 
-    # drop duplicate titles; if the same title is both fake and real, drop it completely
+    # remove duplicates (and titles labelled both fake and real)
     key = df["dataset"] + "|" + df["text"].str.lower()
     conflicting = df.groupby(key)["label"].transform("nunique") > 1
     df = df[~conflicting]
@@ -105,7 +95,6 @@ def load_fakenewsnet(data_dir: Path) -> pd.DataFrame:
 
 # ---------------------------------------------------------------- tokenizer
 
-# words + some punctuation that is common in fake titles ("BREAKING:", "!", "?")
 TOKEN_PATTERN = re.compile(r"[a-z0-9]+(?:'[a-z]+)?|[!?:\"$%]")
 PAD, UNK, MASK = 0, 1, 2
 SPECIALS = ["[PAD]", "[UNK]", "[MASK]"]
@@ -151,7 +140,6 @@ class TextData:
 
 
 def trim(ids: torch.Tensor) -> torch.Tensor:
-    # remove padding columns at the end of a batch (faster)
     longest = int((ids != PAD).sum(1).max().item()) if len(ids) else 1
     return ids[:, :max(longest, 1)]
 
@@ -166,8 +154,6 @@ def mask_words(ids: torch.Tensor, rate: float, generator=None) -> torch.Tensor:
 # ---------------------------------------------------------------- model
 
 class Block(nn.Module):
-    """Pre-norm transformer block. Can keep its attention weights for explain.py."""
-
     def __init__(self, d: int, heads: int, dropout: float, ff_mult: int):
         super().__init__()
         self.ln1, self.ln2 = nn.LayerNorm(d), nn.LayerNorm(d)
@@ -189,8 +175,6 @@ class Block(nn.Module):
 
 
 class NewsTransformer(nn.Module):
-    """Token + position embeddings, a [CLS] token, transformer blocks, linear head on [CLS]."""
-
     def __init__(self, vocab_size: int, max_len: int, n_out: int = 2, d_model: int = 128,
                  n_heads: int = 4, n_layers: int = 2, dropout: float = 0.1, ff_mult: int = 2):
         super().__init__()
@@ -206,7 +190,7 @@ class NewsTransformer(nn.Module):
         return self.tok(ids)
 
     def forward_embeddings(self, emb: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
-        # separate from forward() so integrated gradients can work on the embeddings
+        # separate so integrated gradients can use the embeddings
         b, length, _ = emb.shape
         x = torch.cat([self.cls.expand(b, -1, -1), emb], 1) + self.pos[:, :length + 1]
         x = self.emb_drop(x)
@@ -235,9 +219,8 @@ def build_model(cfg: dict) -> NewsTransformer:
 @torch.no_grad()
 def predict_proba(model: nn.Module, data: TextData, batch_size: int = 512,
                   mask_rate: float = 0.0, seed: int = 0) -> np.ndarray:
-    """Returns P(fake) for every headline. mask_rate hides that share of words."""
     model.eval()
-    gen = torch.Generator().manual_seed(seed)  # same masked words for every model
+    gen = torch.Generator().manual_seed(seed)
     probs = []
     for start in range(0, len(data), batch_size):
         ids = trim(data.ids[start:start + batch_size])
@@ -247,7 +230,6 @@ def predict_proba(model: nn.Module, data: TextData, batch_size: int = 512,
 
 
 def compute_metrics(prob_fake: np.ndarray, y: np.ndarray) -> dict:
-    # macro-F1 is the main metric because the classes are unbalanced
     pred = (prob_fake >= 0.5).astype(int)
     m = {"accuracy": accuracy_score(y, pred),
          "macro_f1": f1_score(y, pred, average="macro", zero_division=0),
@@ -255,7 +237,7 @@ def compute_metrics(prob_fake: np.ndarray, y: np.ndarray) -> dict:
          "fake_recall": recall_score(y, pred, pos_label=1, zero_division=0)}
     try:
         m["roc_auc"] = roc_auc_score(y, prob_fake)
-    except ValueError:  # only one class in y
+    except ValueError:
         m["roc_auc"] = float("nan")
     return m
 
@@ -266,7 +248,6 @@ def class_weights(y: torch.Tensor) -> torch.Tensor:
 
 
 def train_model(model: nn.Module, train: TextData, val: TextData, args, mask_rate: float):
-    """AdamW with early stopping on the weighted validation loss."""
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     weights = class_weights(train.y)
     best_loss, best_state, best_epoch, bad_epochs = float("inf"), None, 0, 0
@@ -304,8 +285,7 @@ def random_split(idx: np.ndarray, held_out: float, seed: int, strata: np.ndarray
 
 
 def website_split(idx: np.ndarray, held_out: float, seed: int, sources: np.ndarray):
-    """Hold out whole websites until ~held_out of the rows are reached.
-    Websites that would overshoot the target too much are skipped."""
+    # hold out whole websites until we have ~held_out of the rows
     rng = np.random.default_rng(seed)
     sizes = pd.Series(sources[idx]).value_counts()
     sites = sizes.index.to_numpy().copy()
@@ -322,7 +302,6 @@ def website_split(idx: np.ndarray, held_out: float, seed: int, sources: np.ndarr
 
 
 def make_splits(df: pd.DataFrame, exp: str, args, seed: int):
-    """Returns a list of (fold_name, train_idx, val_idx, test_idx)."""
     idx = np.arange(len(df))
     strata = (df["dataset"] + "_" + df["label"].astype(str)).to_numpy()
     val_share = args.val_size / (1 - args.test_size)
@@ -429,7 +408,6 @@ def main():
                         "n_val": len(val_rows), "n_test": len(test_rows),
                         "test_fake_share": round(float(labels[test_rows].mean()), 3)}
 
-                # vocab from training titles only
                 vocab = Vocab.build(df["text"].iloc[train_rows], min_freq=args.min_freq)
                 ids = torch.tensor(vocab.encode(df["text"].tolist(), args.max_len), device=device)
                 data = TextData(ids, torch.tensor(labels, device=device))
@@ -442,7 +420,6 @@ def main():
                 train_mask_rate = args.mask_rate if exp == "masked" else 0.0
                 model, best_epoch = train_model(model, train, val, args, train_mask_rate)
 
-                # evaluate on clean titles and with some words masked
                 run_metrics = {}
                 for rate in EVAL_MASK_RATES:
                     m = compute_metrics(predict_proba(model, test, mask_rate=rate, seed=seed),

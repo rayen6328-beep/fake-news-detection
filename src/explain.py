@@ -1,14 +1,7 @@
-"""Word-level explanations for the models saved by transformer.py.
+"""Word importance for the saved models (attention, rollout, IG, occlusion).
+IG and occlusion: positive = towards fake, negative = towards real.
 
-Methods: last-layer [CLS] attention, attention rollout, integrated gradients
-(baseline = [MASK] embeddings) and occlusion. IG and occlusion are signed:
-positive = towards fake, negative = towards real.
-
-Also computes a deletion-based faithfulness test, stability across seeds,
-agreement between methods/experiments, and writes examples.html.
-
-Usage:
-    python src/explain.py --transformer-dir models
+python src/explain.py --transformer-dir models
 """
 from __future__ import annotations
 
@@ -38,10 +31,10 @@ def fake_margin(logits: torch.Tensor) -> torch.Tensor:
 def attention_scores(model, ids: torch.Tensor):
     model.set_store_attention(True)
     model(ids)
-    layers = [blk.last_attn.mean(dim=1) for blk in model.blocks]  # mean over heads
+    layers = [blk.last_attn.mean(dim=1) for blk in model.blocks]
     cls = layers[-1][:, 0, 1:]
 
-    # rollout (Abnar & Zuidema, 2020), identity added for the residual connections
+    # attention rollout (Abnar & Zuidema, 2020)
     identity = torch.eye(layers[0].shape[-1], device=ids.device)
     rollout = None
     for a in layers:
@@ -60,7 +53,7 @@ def integrated_gradients(model, ids: torch.Tensor, steps: int) -> torch.Tensor:
         base[pad] = emb[pad]
     diff = emb - base
     grad_sum = torch.zeros_like(emb)
-    for k in range(steps):  # midpoint riemann sum
+    for k in range(steps):
         point = (base + (k + 0.5) / steps * diff).requires_grad_(True)
         score = fake_margin(model.forward_embeddings(point, pad)).sum()
         grad_sum += torch.autograd.grad(score, point)[0]
@@ -84,8 +77,7 @@ def occlusion(model, ids: torch.Tensor) -> torch.Tensor:
 
 @torch.no_grad()
 def faithfulness(model, ids: torch.Tensor, scores: dict[str, torch.Tensor], seed: int) -> list[dict]:
-    """Mask the top-k words (towards the predicted class) and measure the drop in
-    confidence of the prediction. Compared against masking random words."""
+    # mask the top-k words and check how much the confidence drops (vs random words)
     pad = ids == PAD
     prob = model(ids).softmax(-1)
     pred = prob.argmax(1)
@@ -172,7 +164,6 @@ def word_table(tokens: pd.DataFrame, by: list[str], min_count: int) -> pd.DataFr
 
 
 def stability(tokens: pd.DataFrame, min_count: int) -> pd.DataFrame:
-    """Spearman between seeds of the same experiment/fold, on the words all seeds share."""
     words = word_table(tokens, ["experiment", "fold", "run"], min_count)
     rows = []
     for (exp, fold), g in words.groupby(["experiment", "fold"], sort=False):
@@ -186,7 +177,6 @@ def stability(tokens: pd.DataFrame, min_count: int) -> pd.DataFrame:
 
 
 def method_agreement(tokens: pd.DataFrame) -> pd.DataFrame:
-    # per headline, using absolute values for the signed methods
     sizes = tokens.assign(**{m: tokens[m].abs() for m in SIGNED})
     rows = []
     for exp, g in sizes.groupby("experiment", sort=False):
@@ -235,10 +225,9 @@ def make_plots(top_words: pd.DataFrame, faith: pd.DataFrame, out_dir: Path, n_wo
 
 
 def write_examples_page(examples: list[dict], out_path: Path, per_model: int) -> None:
-    """Headlines coloured by IG: red = towards fake, blue = towards real."""
     rng = np.random.default_rng(0)
     first_runs = {}
-    for e in examples:  # first (lowest seed) run of each setting
+    for e in examples:
         first_runs.setdefault((e["experiment"], e["fold"]), e["run"])
     blocks = []
     for (exp, fold), run in first_runs.items():

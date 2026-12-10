@@ -1,10 +1,7 @@
-"""Predict whether a headline is fake or real with a saved model, and show
-which words pushed the prediction (integrated gradients).
+"""Check a headline with a saved model.
 
-Usage:
-    python src/predict.py "BREAKING: Celebrity couple secretly split"
-    python src/predict.py                      (type headlines one by one)
-    python src/predict.py --model models/masked_seed43.pt "some headline"
+python src/predict.py "some headline"
+python src/predict.py          (type several)
 """
 from __future__ import annotations
 
@@ -44,13 +41,13 @@ def predict(model, vocab: Vocab, max_len: int, headline: str, top: int = 3) -> N
     print(f"     towards real: {', '.join(towards_real) or '-'}")
     unknown = [w for w in words if w not in vocab.stoi]
     if unknown:
-        print(f"     unknown words (not seen in training): {', '.join(unknown)}")
+        print(f"     unknown words: {', '.join(unknown)}")
     print()
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("headline", nargs="*", help="headline to check (leave empty to type several)")
+    p.add_argument("headline", nargs="*")
     p.add_argument("--model", type=Path, default=Path("models/random_seed42.pt"))
     args = p.parse_args()
     if not args.model.exists():
@@ -61,7 +58,7 @@ def main():
     if args.headline:
         predict(model, vocab, max_len, " ".join(args.headline))
         return
-    print("Type a headline and press Enter (empty line to quit).")
+    print("Enter a headline (empty line to quit)")
     while True:
         try:
             headline = input("> ").strip()

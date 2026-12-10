@@ -1,195 +1,81 @@
-# Detecting Fake News with an Explainable Transformer
+# Fake News Detection with an Explainable Transformer
 
-**Course:** B198 End-to-End Data Science Project (Gisma University of Applied Sciences)
-**Topic:** Detecting and Mitigating Fake News
+Project for B198 End-to-End Data Science Project (Gisma University of Applied Sciences), topic "Detecting and Mitigating Fake News".
 
-This project trains a Transformer to tell **fake** from **real** news headlines, then explains
-**which words** made it decide. Four experiments test whether the detector really understands
-the *content*, or only takes shortcuts such as recognising the website.
+I train a small transformer to classify news headlines as fake or real and then look at which words the model uses. I also test if the model still works when the test data comes from different websites or a different type of news.
 
----
+## Dataset
 
-## 1. Dataset
+FakeNewsNet (Shu et al., 2020): https://github.com/KaiDMML/FakeNewsNet
 
-**FakeNewsNet** (Shu et al., 2020), <https://github.com/KaiDMML/FakeNewsNet>
+The 4 csv files are in `data/raw/` (politifact = politics, gossipcop = celebrity news). I only use the `title` column. After removing empty and duplicate titles:
 
-| File (in `data/raw/`) | What's inside |
-|---|---|
-| `politifact_fake.csv`, `politifact_real.csv` | Political news, fact-checked by PolitiFact |
-| `gossipcop_fake.csv`, `gossipcop_real.csv` | Celebrity news, fact-checked by GossipCop |
-
-Columns: `id`, `news_url`, `title` (the headline), `tweet_ids` (tweets that shared it).
-After cleaning (broken characters fixed, empty and duplicate headlines removed):
-
-| Dataset | Headlines | Fake share | Websites |
+| | headlines | fake | websites |
 |---|---|---|---|
-| GossipCop | 20,615 | 23 % | 2,342 |
-| PolitiFact | 981 | 43 % | 459 |
+| gossipcop | 20615 | 23% | 2342 |
+| politifact | 981 | 43% | 459 |
 
-> The classes are **unbalanced**: most headlines are real. That's why the main score is
-> **macro-F1** (it treats fake and real equally), not accuracy.
+The data is unbalanced, so I use macro-F1 as the main metric.
 
-## 2. Setup (once)
+## How to run
 
-You need Python 3.9 or newer.
-
-```powershell
+```
 pip install -r requirements.txt
-```
-
-If installing `torch` fails, use the CPU version:
-
-```powershell
-pip install torch --index-url https://download.pytorch.org/whl/cpu
-```
-
-## 3. Run it
-
-**Step 1: train** (about 30–45 minutes on a laptop CPU):
-
-```powershell
 python src/transformer.py --experiments random grouped masked cross --seeds 42 43 44 --save-model models
-```
-
-**Step 2: explain** (about 10 minutes):
-
-```powershell
 python src/explain.py --transformer-dir models
 ```
 
-In a hurry? Add `--quick` to either command for a fast, rougher trial run.
+Training takes around 30-40 min on CPU (`--quick` for a short test run).
 
-**Step 3: try your own headline.** A trained model (`models/random_seed42.pt`) is included in the
-repository, so this works right after the setup, without training first:
-
-```powershell
-python src/predict.py "BREAKING: Celebrity couple secretly split"
-```
-
-Leave out the headline to type several in a row. `--model models/masked_seed43.pt` picks another
-model. The output shows fake/real, the probability, and the words that pushed each way.
-
-> It judges **how a headline is written**, based on 2017–2018 gossip and political news.
-> It does not check facts. Topics or names it never saw in training are unreliable.
-
-## 4. Project layout
+To check your own headline (a trained model is already in `models/`):
 
 ```
-data/raw/            the 4 FakeNewsNet CSV files                 (input)
-src/transformer.py   trains the Transformer + a baseline         -> models/, results/
-src/explain.py       explains the models word by word           -> explanations/
-src/predict.py       checks any headline you type
-models/              one saved model per run (re-creatable)
-results/             scores tables
-explanations/        word tables, charts and examples.html
-requirements.txt     Python packages
+python src/predict.py "BREAKING: celebrity couple secretly split"
 ```
 
-**The flow:**
-```
-data/raw/  ->  transformer.py  ->  models/ + results/  ->  explain.py  ->  explanations/
-```
+## Experiments
 
----
+- **random**: normal stratified split (65/15/20)
+- **grouped**: split by website, so the test set only has websites the model never saw
+- **masked**: 25% of the words are replaced by [MASK] during training
+- **cross**: train on gossipcop and test on politifact, and the other way around
 
-## 5. Key ideas
+Every experiment is run with seeds 42, 43, 44. I also train TF-IDF + logistic regression on the same splits as a baseline.
 
-### How the Transformer reads a headline
+## Results
 
-```
-"BREAKING: Obama to pay $400 million!"
-  -> words:   [CLS] breaking : obama to pay $ 400 million !
-  -> each word becomes a vector, plus a vector for its position
-  -> attention layers: every word "looks at" every other word
-  -> the [CLS] summary token -> fake or real
-```
+Macro-F1, mean ± std over 3 seeds:
 
-Words seen fewer than 2 times in training become `[UNK]` (unknown). Hidden words become `[MASK]`.
-
-### The four experiments
-
-| Experiment | How the data is split | Question it answers |
+| | transformer | tf-idf baseline |
 |---|---|---|
-| `random` | headlines shuffled at random | How well can we detect fake news in the easiest setting? |
-| `grouped` | by **website**: each site only in train *or* test | Does the model detect fake *content*, or just recognise fake *websites*? |
-| `masked` | random split, 25 % of words hidden while training | Is the model more robust when words are missing? |
-| `cross` | train on gossip, test on politics (and the reverse) | Does a detector work on a **new kind** of news? |
+| random | 0.716 ± 0.009 | 0.769 ± 0.005 |
+| grouped | 0.704 ± 0.023 | 0.768 ± 0.027 |
+| masked | 0.709 ± 0.014 | 0.769 ± 0.005 |
+| gossipcop → politifact | 0.549 ± 0.022 | 0.552 ± 0.010 |
+| politifact → gossipcop | 0.404 ± 0.050 | 0.432 ± 0.010 |
 
-Each experiment runs with 3 seeds (42, 43, 44) and reports **mean ± std**, so one lucky run can't
-mislead us.
+- The baseline is better than the transformer. Headlines are short and the dataset is not very big.
+- Grouped is only slightly lower than random, so the model is not just learning the websites.
+- With 50% of the test words masked, the masked model gets 0.638 vs 0.571 for random, so the masking helps.
+- Cross-domain is close to guessing, so a model trained on one type of news doesn't transfer.
 
-### The baseline
+For the explanations, integrated gradients and occlusion were more faithful than attention (removing their top 5 words drops the confidence by ~0.36, attention ~0.18-0.21, random words 0.13). A lot of the top "fake" words are celebrity names (brad, angelina, gwen), so the model partly learns who the news is about.
 
-**TF-IDF + logistic regression** only counts which words appear. It's fast and simple. It's
-trained on exactly the same splits, so we can see whether the Transformer is worth its extra cost.
+## Files
 
-### The four explanation methods
+```
+data/raw/            dataset
+src/transformer.py   training + baseline
+src/explain.py       word importance, faithfulness, examples.html
+src/predict.py       test a single headline
+results/             scores
+explanations/        plots, tables and examples.html
+```
 
-| Method | Idea in one sentence | Direction? |
-|---|---|---|
-| `attention_cls` | How much the summary token *looks at* each word | no |
-| `attention_rollout` | Same, followed through all layers | no |
-| `ig` (Integrated Gradients) | Fade each word in from `[MASK]` and add up how much the fake score moves | yes: + fake, − real |
-| `occlusion` | Hide one word and see how much the fake score drops | yes: + fake, − real |
+## References
 
-**Faithfulness test:** remove the top-k words a method calls important. If the method is right,
-the model's confidence should drop much more than when removing random words.
+Shu, K., Mahudeswaran, D., Wang, S., Lee, D. and Liu, H. (2020) 'FakeNewsNet: A data repository with news content, social context, and spatiotemporal information for studying fake news on social media', *Big Data*, 8(3), pp. 171-188.
 
----
+Abnar, S. and Zuidema, W. (2020) 'Quantifying attention flow in transformers', *Proceedings of ACL 2020*, pp. 4190-4197.
 
-## 6. Reading the results
-
-### `results/` (from transformer.py)
-
-| File | What's inside |
-|---|---|
-| `transformer_summary.csv` | mean ± std of every score, per model and experiment. **Start here.** |
-| `transformer_runs.csv` | every single run |
-| `dataset_summary.csv` | the dataset table above |
-
-| Score | Meaning (higher = better) |
-|---|---|
-| `macro_f1` | main score: average F1 of the fake and real classes |
-| `roc_auc` | how well fake headlines are ranked above real ones (0.5 = guessing) |
-| `fake_precision` | of the headlines flagged fake, how many really are fake |
-| `fake_recall` | of all fake headlines, how many were caught |
-
-`eval_mask_rate` = share of test words hidden. The slower the score drops, the more robust the model.
-
-### `explanations/` (from explain.py)
-
-| File | Question it answers |
-|---|---|
-| `examples.html` | **Open in a browser.** Headlines with red (fake) and blue (real) words |
-| `top_words_<experiment>.png` | Which words push towards fake or real? |
-| `faithfulness.png` / `.csv` | Which explanation method can we trust? |
-| `stability_across_seeds.csv` | Do the 3 seeds point to the same words? |
-| `method_agreement.csv` | Do the methods agree with each other? |
-| `experiment_agreement.csv` | Do the experiments rely on the same words? |
-| `top_words.csv` | All word scores per experiment |
-| `word_scores_per_headline.csv` | Every word of every explained headline (detailed) |
-
----
-
-## 7. Common problems
-
-| Problem | Fix |
-|---|---|
-| `No module named 'torch'` | Run the setup step again. |
-| `Missing data file: data/raw/...` | Put the 4 FakeNewsNet CSV files in `data/raw/`. |
-| `No models found in models/` | Run step 1 with `--save-model models` first. |
-| It's too slow | Add `--quick`, or use one seed: `--seeds 42`. |
-
-## 8. Ideas to explore
-
-1. Change `--mask-rate` (0.1, 0.5). Does `masked` become more robust?
-2. Bigger or smaller model: `--n-layers 4` or `--d-model 64`. Does it beat the baseline?
-3. In `examples.html`, find headlines the model got wrong. Which words misled it?
-4. Compare the `grouped` and `random` scores. How much of "fake news detection" is really
-   "fake website detection"?
-
-## Reference
-
-Shu, K., Mahudeswaran, D., Wang, S., Lee, D. and Liu, H. (2020) 'FakeNewsNet: A data repository
-with news content, social context, and spatiotemporal information for studying fake news on social
-media', *Big Data*, 8(3), pp. 171–188.
+Sundararajan, M., Taly, A. and Yan, Q. (2017) 'Axiomatic attribution for deep networks', *Proceedings of ICML 2017*, pp. 3319-3328.
