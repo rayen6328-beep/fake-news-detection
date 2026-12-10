@@ -1,0 +1,9 @@
+# Python's own cache files
+__pycache__/
+*.pyc
+
+# Trained models: large and re-creatable with src/transformer.py
+models/
+
+# Log of the last run
+run_log.txt

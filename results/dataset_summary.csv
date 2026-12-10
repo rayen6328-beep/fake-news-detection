@@ -1,0 +1,3 @@
+dataset,headlines,fake,websites,median_words,median_tweets,fake_share
+gossipcop,20615,4773,2342,12.0,38.0,0.232
+politifact,981,426,459,10.0,30.0,0.434
