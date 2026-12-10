@@ -59,12 +59,25 @@ python src/explain.py --transformer-dir models
 
 In a hurry? Add `--quick` to either command for a fast, rougher trial run.
 
+**Step 3: try your own headline:**
+
+```powershell
+python src/predict.py "BREAKING: Celebrity couple secretly split"
+```
+
+Leave out the headline to type several in a row. `--model models/masked_seed43.pt` picks another
+model. The output shows fake/real, the probability, and the words that pushed each way.
+
+> It judges **how a headline is written**, based on 2017–2018 gossip and political news.
+> It does not check facts. Topics or names it never saw in training are unreliable.
+
 ## 4. Project layout
 
 ```
 data/raw/            the 4 FakeNewsNet CSV files                 (input)
 src/transformer.py   trains the Transformer + a baseline         -> models/, results/
 src/explain.py       explains the models word by word           -> explanations/
+src/predict.py       checks any headline you type
 models/              one saved model per run (re-creatable)
 results/             scores tables
 explanations/        word tables, charts and examples.html
