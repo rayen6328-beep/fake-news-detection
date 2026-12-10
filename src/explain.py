@@ -1,36 +1,14 @@
-"""
-explain.py - WHICH WORDS made the Transformer say "fake" or "real"?
-====================================================================
+"""Word-level explanations for the models saved by transformer.py.
 
-Run this AFTER transformer.py has saved models:
+Methods: last-layer [CLS] attention, attention rollout, integrated gradients
+(baseline = [MASK] embeddings) and occlusion. IG and occlusion are signed:
+positive = towards fake, negative = towards real.
 
+Also computes a deletion-based faithfulness test, stability across seeds,
+agreement between methods/experiments, and writes examples.html.
+
+Usage:
     python src/explain.py --transformer-dir models
-    (add --quick for a faster, rougher run)
-
-For every saved model, on its own test headlines, it gives every word a
-score with four methods:
-
-  attention_cls      How much the [CLS] summary token LOOKS AT each word in
-                     the last layer. Cheap, but looking is not the same as
-                     using - often unreliable.
-  attention_rollout  Same idea, followed through all layers.
-  ig                 Integrated Gradients: slowly "fade in" each word from
-                     [MASK] to the real word and add up how much the
-                     fake-vs-real score moves.  + = pushes towards FAKE,
-                     - = pushes towards REAL.
-  occlusion          Replace one word at a time with [MASK] and see how much
-                     the fake-vs-real score changes. Simple and direct.
-
-Then it answers five questions:
-  1. Which words signal fake / real news?                    -> top_words.csv, top_words_<exp>.png
-  2. Which method is FAITHFUL? Remove the top-k words a        -> faithfulness.csv, faithfulness.png
-     method calls important: the prediction should change
-     much more than when removing random words.
-  3. Are explanations stable across seeds?                    -> stability_across_seeds.csv
-  4. Do the four methods agree?                               -> method_agreement.csv
-  5. Do the experiments rely on the same words?               -> experiment_agreement.csv
-Plus examples.html: coloured headlines, a way to SHOW users why a headline
-looks fake (brief item 2: teaching users to judge truthfulness).
 """
 from __future__ import annotations
 
@@ -44,34 +22,29 @@ import pandas as pd
 import torch
 from scipy.stats import spearmanr
 
-# We reuse the data and model code from transformer.py
 from transformer import (MASK, PAD, Vocab, build_model, get_device, load_fakenewsnet,
                          tokenize, trim)
 
 METHODS = ("attention_cls", "attention_rollout", "ig", "occlusion")
-SIGNED = ("ig", "occlusion")          # these have a direction: + fake, - real
-TOP_K = (1, 2, 3, 5)                  # how many words to remove in the faithfulness test
+SIGNED = ("ig", "occlusion")
+TOP_K = (1, 2, 3, 5)
 
 
-# =============================================================================
-# THE FOUR METHODS (each returns a score per word: shape (headlines, words))
-# =============================================================================
 def fake_margin(logits: torch.Tensor) -> torch.Tensor:
-    """score(fake) - score(real): > 0 means the model leans towards FAKE."""
     return logits[:, 1] - logits[:, 0]
 
 
 @torch.no_grad()
 def attention_scores(model, ids: torch.Tensor):
-    """Methods 1 and 2: last-layer [CLS] attention and attention rollout."""
     model.set_store_attention(True)
     model(ids)
-    layers = [blk.last_attn.mean(dim=1) for blk in model.blocks]   # average over heads
-    cls = layers[-1][:, 0, 1:]                                      # [CLS] row, word columns
+    layers = [blk.last_attn.mean(dim=1) for blk in model.blocks]  # mean over heads
+    cls = layers[-1][:, 0, 1:]
 
+    # rollout (Abnar & Zuidema, 2020), identity added for the residual connections
     identity = torch.eye(layers[0].shape[-1], device=ids.device)
     rollout = None
-    for a in layers:                       # + identity because of residual connections
+    for a in layers:
         a = 0.5 * a + 0.5 * identity
         a = a / a.sum(dim=-1, keepdim=True)
         rollout = a if rollout is None else a @ rollout
@@ -80,16 +53,14 @@ def attention_scores(model, ids: torch.Tensor):
 
 
 def integrated_gradients(model, ids: torch.Tensor, steps: int) -> torch.Tensor:
-    """Method 3: go from all-[MASK] to the real headline in `steps` small steps
-    and add up the gradients of the fake-vs-real score."""
     pad = ids == PAD
     with torch.no_grad():
         emb = model.embed(ids)
         base = model.tok.weight[MASK].expand_as(emb).clone()
-        base[pad] = emb[pad]                                   # padding stays padding
+        base[pad] = emb[pad]
     diff = emb - base
     grad_sum = torch.zeros_like(emb)
-    for k in range(steps):
+    for k in range(steps):  # midpoint riemann sum
         point = (base + (k + 0.5) / steps * diff).requires_grad_(True)
         score = fake_margin(model.forward_embeddings(point, pad)).sum()
         grad_sum += torch.autograd.grad(score, point)[0]
@@ -99,7 +70,6 @@ def integrated_gradients(model, ids: torch.Tensor, steps: int) -> torch.Tensor:
 
 @torch.no_grad()
 def occlusion(model, ids: torch.Tensor) -> torch.Tensor:
-    """Method 4: hide one word at a time; how much does the fake score drop?"""
     pad = ids == PAD
     base = fake_margin(model(ids))
     scores = torch.zeros(ids.shape, device=ids.device)
@@ -114,14 +84,13 @@ def occlusion(model, ids: torch.Tensor) -> torch.Tensor:
 
 @torch.no_grad()
 def faithfulness(model, ids: torch.Tensor, scores: dict[str, torch.Tensor], seed: int) -> list[dict]:
-    """Remove the k words each method finds most important (towards the
-    PREDICTED class) and measure how much the model's confidence drops.
-    A faithful method causes a bigger drop than removing random words."""
+    """Mask the top-k words (towards the predicted class) and measure the drop in
+    confidence of the prediction. Compared against masking random words."""
     pad = ids == PAD
     prob = model(ids).softmax(-1)
     pred = prob.argmax(1)
     p_pred = prob.gather(1, pred[:, None])[:, 0]
-    direction = torch.where(pred == 1, 1.0, -1.0)[:, None]     # fake -> +, real -> -
+    direction = torch.where(pred == 1, 1.0, -1.0)[:, None]
 
     gen = torch.Generator().manual_seed(seed)
     ranking = {m: (s * direction if m in SIGNED else s) for m, s in scores.items()}
@@ -138,9 +107,6 @@ def faithfulness(model, ids: torch.Tensor, scores: dict[str, torch.Tensor], seed
     return rows
 
 
-# =============================================================================
-# EXPLAIN ONE SAVED MODEL
-# =============================================================================
 def run_name(ck: dict) -> str:
     return "_".join(str(x) for x in (ck["experiment"], f"seed{ck['seed']}", ck["fold"]) if x)
 
@@ -153,7 +119,7 @@ def explain_one_model(path: Path, args, device, data_cache: dict):
     df = data_cache[data_dir]
 
     test_rows = np.array(ck["test_idx"])
-    if len(test_rows) > args.max_samples:                  # explaining fewer headlines is faster
+    if len(test_rows) > args.max_samples:
         test_rows = np.sort(np.random.default_rng(ck["seed"]).choice(test_rows, args.max_samples, replace=False))
     texts = df["text"].iloc[test_rows].tolist()
     labels = df["label"].iloc[test_rows].to_numpy()
@@ -193,25 +159,20 @@ def explain_one_model(path: Path, args, device, data_cache: dict):
     return token_rows, faith_rows, examples
 
 
-# =============================================================================
-# SUMMARIES, PLOTS AND THE EXAMPLES PAGE
-# =============================================================================
 def mean_pairwise_spearman(vectors: list[np.ndarray]) -> float:
-    """Average rank correlation of every pair: 1 = same order, 0 = unrelated."""
     if len(vectors) < 2:
         return float("nan")
     return float(np.nanmean([spearmanr(a, b).correlation for a, b in itertools.combinations(vectors, 2)]))
 
 
 def word_table(tokens: pd.DataFrame, by: list[str], min_count: int) -> pd.DataFrame:
-    """Average score of every word (only words seen at least `min_count` times)."""
     table = tokens.groupby(by + ["word"])[list(METHODS)].mean()
     table["count"] = tokens.groupby(by + ["word"]).size()
     return table[table["count"] >= min_count].reset_index()
 
 
 def stability(tokens: pd.DataFrame, min_count: int) -> pd.DataFrame:
-    """Do different SEEDS (same experiment, same fold) rank the words the same way?"""
+    """Spearman between seeds of the same experiment/fold, on the words all seeds share."""
     words = word_table(tokens, ["experiment", "fold", "run"], min_count)
     rows = []
     for (exp, fold), g in words.groupby(["experiment", "fold"], sort=False):
@@ -225,8 +186,7 @@ def stability(tokens: pd.DataFrame, min_count: int) -> pd.DataFrame:
 
 
 def method_agreement(tokens: pd.DataFrame) -> pd.DataFrame:
-    """Within each headline: do two methods find the same words important?
-    (We compare the SIZE of the scores, ignoring the + / - direction.)"""
+    # per headline, using absolute values for the signed methods
     sizes = tokens.assign(**{m: tokens[m].abs() for m in SIGNED})
     rows = []
     for exp, g in sizes.groupby("experiment", sort=False):
@@ -240,10 +200,10 @@ def method_agreement(tokens: pd.DataFrame) -> pd.DataFrame:
 def make_plots(top_words: pd.DataFrame, faith: pd.DataFrame, out_dir: Path, n_words: int) -> None:
     try:
         import matplotlib
-        matplotlib.use("Agg")                     # save to files, no window
+        matplotlib.use("Agg")
         import matplotlib.pyplot as plt
     except ImportError:
-        print("matplotlib is not installed - skipping plots (pip install matplotlib)")
+        print("matplotlib not installed, skipping plots")
         return
 
     for setting, g in top_words.groupby("setting", sort=False):
@@ -253,8 +213,8 @@ def make_plots(top_words: pd.DataFrame, faith: pd.DataFrame, out_dir: Path, n_wo
         fig, ax = plt.subplots(figsize=(7, 0.28 * len(both) + 1.5))
         ax.barh(both["word"], both["ig"], color=["#c0392b" if v > 0 else "#2e6da4" for v in both["ig"]])
         ax.axvline(0, color="black", linewidth=0.8)
-        ax.set_xlabel("average Integrated Gradients  (<- real | fake ->)")
-        ax.set_title(f"Words that push towards fake (red) or real (blue) - {setting}")
+        ax.set_xlabel("mean integrated gradients  (<- real | fake ->)")
+        ax.set_title(f"Top words - {setting}")
         fig.tight_layout()
         fig.savefig(out_dir / f"top_words_{setting.replace('->', '-to-').replace(' ', '_')}.png", dpi=150)
         plt.close(fig)
@@ -265,9 +225,9 @@ def make_plots(top_words: pd.DataFrame, faith: pd.DataFrame, out_dir: Path, n_wo
         style = dict(linestyle="--", color="grey") if method == "random" else {}
         ax.plot(curve.index, curve[method], marker="o", label=method, **style)
     ax.set_xticks(list(curve.index))
-    ax.set_xlabel("number of top words removed (k)")
-    ax.set_ylabel("drop in confidence of the prediction")
-    ax.set_title("Faithfulness: higher = the method found words the model really uses")
+    ax.set_xlabel("top-k words masked")
+    ax.set_ylabel("drop in predicted-class probability")
+    ax.set_title("Faithfulness (deletion test)")
     ax.legend()
     fig.tight_layout()
     fig.savefig(out_dir / "faithfulness.png", dpi=150)
@@ -275,12 +235,11 @@ def make_plots(top_words: pd.DataFrame, faith: pd.DataFrame, out_dir: Path, n_wo
 
 
 def write_examples_page(examples: list[dict], out_path: Path, per_model: int) -> None:
-    """An HTML page with coloured headlines: red words push towards FAKE, blue towards REAL."""
+    """Headlines coloured by IG: red = towards fake, blue = towards real."""
     rng = np.random.default_rng(0)
     first_runs = {}
-    for e in examples:                              # one model (lowest seed) per experiment + fold
-        key = (e["experiment"], e["fold"])
-        first_runs.setdefault(key, e["run"])
+    for e in examples:  # first (lowest seed) run of each setting
+        first_runs.setdefault((e["experiment"], e["fold"]), e["run"])
     blocks = []
     for (exp, fold), run in first_runs.items():
         pool = [e for e in examples if e["run"] == run and len(e["words"]) >= 3]
@@ -307,29 +266,26 @@ body{{font-family:system-ui,sans-serif;max-width:900px;margin:2em auto;padding:0
 li{{margin:.9em 0;list-style:none}} .h span{{padding:2px 3px;border-radius:3px;line-height:1.9}}
 .m{{font-size:.85em;color:#555}} .correct{{color:#1e8449}} .wrong{{color:#c0392b}} small{{color:#888;font-weight:normal}}
 .key span{{padding:2px 6px;border-radius:3px}}</style></head><body>
-<h1>Why did the model call a headline fake?</h1>
-<p class="key">Word colours come from Integrated Gradients:
-<span style="background:rgba(192,57,43,.6)">red = pushes towards FAKE</span>
-<span style="background:rgba(46,109,164,.6)">blue = pushes towards REAL</span>.
-Stronger colour = stronger effect. Hover a word to see its score.</p>
+<h1>Example explanations</h1>
+<p class="key">Integrated gradients per word:
+<span style="background:rgba(192,57,43,.6)">towards fake</span>
+<span style="background:rgba(46,109,164,.6)">towards real</span>
+(hover a word for its score)</p>
 {''.join(blocks)}</body></html>""", encoding="utf-8")
 
 
-# =============================================================================
-# MAIN PROGRAM
-# =============================================================================
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--transformer-dir", type=Path, default=Path("models"), help="folder with the saved .pt models")
-    p.add_argument("--data-dir", type=Path, default=None, help="use this data folder instead of the saved one")
+    p.add_argument("--transformer-dir", type=Path, default=Path("models"))
+    p.add_argument("--data-dir", type=Path, default=None, help="override the data folder saved in the models")
     p.add_argument("--out-dir", type=Path, default=Path("explanations"))
-    p.add_argument("--max-samples", type=int, default=500, help="max test headlines explained per model")
-    p.add_argument("--ig-steps", type=int, default=32, help="steps for Integrated Gradients")
-    p.add_argument("--min-count", type=int, default=5, help="ignore words seen fewer times than this")
-    p.add_argument("--top-words", type=int, default=12, help="words per side in the plots")
+    p.add_argument("--max-samples", type=int, default=500, help="test headlines per model")
+    p.add_argument("--ig-steps", type=int, default=32)
+    p.add_argument("--min-count", type=int, default=5, help="min occurrences for a word to be reported")
+    p.add_argument("--top-words", type=int, default=12)
     p.add_argument("--examples", type=int, default=8, help="headlines per model in examples.html")
     p.add_argument("--batch-size", type=int, default=64)
-    p.add_argument("--quick", action="store_true", help="faster, rougher run")
+    p.add_argument("--quick", action="store_true")
     p.add_argument("--device", default="auto")
     args = p.parse_args()
     if args.quick:
@@ -342,9 +298,9 @@ def main():
     device = get_device(args.device)
     model_files = sorted(args.transformer_dir.glob("*.pt"))
     if not model_files:
-        raise SystemExit(f"No models found in {args.transformer_dir}/. Run transformer.py with --save-model first.")
+        raise SystemExit(f"No models found in {args.transformer_dir}/ (run transformer.py --save-model first)")
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    print(f"Explaining {len(model_files)} models with: {', '.join(METHODS)}\n")
+    print(f"Explaining {len(model_files)} models\n")
 
     token_rows, faith_rows, examples, cache = [], [], [], {}
     for path in model_files:
@@ -356,20 +312,17 @@ def main():
     tokens = pd.DataFrame(token_rows)
     tokens.to_csv(args.out_dir / "word_scores_per_headline.csv", index=False)
 
-    # 1. words that signal fake / real (averaged over seeds)
     top_words = word_table(tokens, ["setting"], args.min_count)
     order = {s: i for i, s in enumerate(dict.fromkeys(tokens["setting"]))}
     top_words = top_words.sort_values(["setting", "ig"], ascending=[True, False],
                                       key=lambda c: c.map(order) if c.name == "setting" else c)
     top_words.to_csv(args.out_dir / "top_words.csv", index=False)
 
-    # 2. faithfulness
     faith = pd.DataFrame(faith_rows).groupby(["experiment", "method", "k"], sort=False)[["drop", "n"]].sum().reset_index()
     faith["avg_drop"] = faith["drop"] / faith["n"]
     faith = faith.drop(columns=["drop", "n"])
     faith.to_csv(args.out_dir / "faithfulness.csv", index=False)
 
-    # 3-5. stability, method agreement, experiment agreement
     stab = stability(tokens, args.min_count)
     stab.to_csv(args.out_dir / "stability_across_seeds.csv", index=False)
     agree = method_agreement(tokens)
@@ -381,28 +334,26 @@ def main():
     make_plots(top_words, faith, args.out_dir, args.top_words)
     write_examples_page(examples, args.out_dir / "examples.html", args.examples)
 
-    # ---- readable report
     pd.set_option("display.width", 160)
-    print("\n=== QUESTION 1: words that push towards FAKE / REAL (Integrated Gradients) ===")
+    print("\n=== Top words (integrated gradients) ===")
     for setting, g in top_words.groupby("setting", sort=False):
         fake = ", ".join(g.nlargest(8, "ig")["word"])
         real = ", ".join(g.nsmallest(8, "ig")["word"])
         print(f"  [{setting}]\n     fake: {fake}\n     real: {real}")
 
-    print("\n=== QUESTION 2: faithfulness - confidence drop after removing the top-k words ===")
-    print("    (higher = better; every method should beat 'random')")
+    print("\n=== Faithfulness: confidence drop after masking top-k words ===")
     print(faith.groupby(["method", "k"])["avg_drop"].mean().unstack("k").round(3).to_string())
 
-    print("\n=== QUESTION 3: same word ranking across seeds? (Spearman: 1 = identical) ===")
+    print("\n=== Stability across seeds (Spearman) ===")
     print(stab.groupby(["experiment", "method"], sort=False)["mean_pairwise_spearman"].mean()
           .unstack("method").round(3).to_string())
 
-    print("\n=== QUESTION 4: do the methods agree? (mean Spearman within a headline) ===")
+    print("\n=== Method agreement (Spearman within headline) ===")
     print(agree.groupby(["method_a", "method_b"])["spearman"].mean().round(3).to_string())
 
-    print("\n=== QUESTION 5: do the experiments use the same words? (Integrated Gradients, Spearman) ===")
+    print("\n=== Experiment agreement (integrated gradients, Spearman) ===")
     print(exp_agree.round(3).to_string())
-    print(f"\nAll tables, plots and examples.html saved in {args.out_dir}/")
+    print(f"\nSaved to {args.out_dir}/")
 
 
 if __name__ == "__main__":

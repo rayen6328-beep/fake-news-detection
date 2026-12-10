@@ -1,57 +1,15 @@
-"""
-transformer.py - Detect fake news headlines with a Transformer.
-================================================================
+"""Fake news detection on FakeNewsNet headlines with a small Transformer.
 
-DATA
-----
-FakeNewsNet (Shu et al., 2020) - https://github.com/KaiDMML/FakeNewsNet
-Four CSV files in data/raw/ (columns: id, news_url, title, tweet_ids):
-    politifact_fake.csv  politifact_real.csv   political news, checked by PolitiFact
-    gossipcop_fake.csv   gossipcop_real.csv    celebrity news, checked by GossipCop
-We use the TITLE (headline) as input and predict: fake (1) or real (0).
+Experiments:
+    random   - stratified random split
+    grouped  - split by news website (no website in both train and test)
+    masked   - random split, 25% of words replaced by [MASK] during training
+    cross    - train on one dataset, test on the other (gossipcop <-> politifact)
 
-WHAT THIS SCRIPT DOES
----------------------
-Trains a small Transformer (and a simple baseline for comparison) in four
-ways, each answering a different question:
+A TF-IDF + logistic regression baseline is trained on the same splits.
 
-   random   Shuffle all headlines and split them into train / validation / test.
-            -> How well can we detect fake news in the easiest setting?
-
-   grouped  Split by NEWS WEBSITE: a website is either in train or in test,
-            never both. -> Does the model detect fake CONTENT, or has it just
-            memorised which websites publish fake news? (source leakage)
-
-   masked   Like random, but during training 25 % of the words are randomly
-            hidden with a [MASK] token. -> Is the model more robust when
-            words are missing or changed?
-
-   cross    Train on one topic and test on the other:
-            gossip -> politics and politics -> gossip.
-            -> Does a fake-news detector work on a new kind of news?
-
-Every model is tested on clean headlines AND with 10 / 25 / 50 % of the words
-hidden. Everything runs for several seeds (e.g. 42 43 44) so we can report
-mean ± std.
-
-The BASELINE is TF-IDF + logistic regression: a classic, fast method that
-only counts words. If the Transformer can't beat it, the Transformer is not
-worth its extra cost - an important point for the report.
-
-HOW TO RUN
-----------
+Usage:
     python src/transformer.py --experiments random grouped masked cross --seeds 42 43 44 --save-model models
-    (add --quick for a fast trial run)
-
-Sections of this file:
-    1. Settings and helpers
-    2. Loading and cleaning the data
-    3. Turning text into numbers (tokenizer)
-    4. The model
-    5. Training and testing
-    6. Splitting the data for each experiment
-    7. The baseline
-    8. Main program
 """
 from __future__ import annotations
 
@@ -76,15 +34,11 @@ from sklearn.metrics import (accuracy_score, f1_score, precision_score,
 from sklearn.model_selection import train_test_split
 
 EXPERIMENTS = ("random", "grouped", "masked", "cross")
-EVAL_MASK_RATES = (0.0, 0.1, 0.25, 0.5)   # fraction of test words hidden during evaluation
+EVAL_MASK_RATES = (0.0, 0.1, 0.25, 0.5)
 DATASETS = ("politifact", "gossipcop")
 
 
-# =============================================================================
-# 1. SETTINGS AND HELPERS
-# =============================================================================
 def set_seed(seed: int) -> None:
-    """Fix all random number generators so a run can be repeated exactly."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -93,25 +47,19 @@ def set_seed(seed: int) -> None:
 
 
 def get_device(name: str = "auto") -> torch.device:
-    """Use the graphics card (GPU) if there is one, otherwise the processor (CPU)."""
     if name == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return torch.device(name)
 
 
 def safe_name(text: str) -> str:
-    """Make a string safe to use in a file name."""
     return re.sub(r"[^A-Za-z0-9_.-]+", "-", str(text))
 
 
-# =============================================================================
-# 2. LOADING AND CLEANING THE DATA
-# =============================================================================
-def fix_mojibake(text: str) -> str:
-    """Repair broken characters such as 'â€™' (should be ’).
+# ---------------------------------------------------------------- data
 
-    They appear when UTF-8 text was read with the wrong encoding.
-    """
+def fix_mojibake(text: str) -> str:
+    # some titles were saved with the wrong encoding, e.g. "â€™" instead of "’"
     if "â" in text or "Ã" in text:
         try:
             return text.encode("cp1252").decode("utf-8")
@@ -121,45 +69,29 @@ def fix_mojibake(text: str) -> str:
 
 
 def website_of(url, row_id: str) -> str:
-    """'https://www.dailymail.co.uk/news/...' -> 'dailymail.co.uk'.
-
-    Rows without a URL get their own unique name, so they never end up in
-    the same group as anything else.
-    """
     if not isinstance(url, str) or not url.strip():
-        return f"unknown:{row_id}"
+        return f"unknown:{row_id}"  # no url -> own group
     host = re.sub(r"^[a-z]+://", "", url.strip().lower()).split("/")[0]
     return host.removeprefix("www.") or f"unknown:{row_id}"
 
 
 def load_fakenewsnet(data_dir: Path) -> pd.DataFrame:
-    """Read the four FakeNewsNet CSV files and return ONE clean table.
-
-    Columns of the result:
-        text      the headline
-        label     1 = fake, 0 = real
-        dataset   'politifact' or 'gossipcop'
-        source    the website the news came from
-        n_tweets  how many tweets shared it (how much users spread it)
-    """
+    """Load the 4 FakeNewsNet csv files into one cleaned dataframe (label 1 = fake)."""
     parts = []
     for dataset in DATASETS:
         for kind, label in (("fake", 1), ("real", 0)):
             path = Path(data_dir) / f"{dataset}_{kind}.csv"
             if not path.exists():
-                raise SystemExit(f"Missing data file: {path}\n"
-                                 "Put the four FakeNewsNet CSV files in that folder.")
+                raise SystemExit(f"Missing data file: {path}")
             part = pd.read_csv(path, dtype=str)
             part["label"], part["dataset"] = label, dataset
             parts.append(part)
     df = pd.concat(parts, ignore_index=True)
 
-    # --- clean the headlines
     df["text"] = df["title"].fillna("").map(fix_mojibake).str.replace(r"\s+", " ", regex=True).str.strip()
-    df = df[df["text"].str.len() > 0]                     # no headline -> nothing to learn
+    df = df[df["text"].str.len() > 0]
 
-    # --- remove duplicates: the same headline twice in one dataset.
-    # If it is labelled BOTH fake and real, we can't trust it, so drop it completely.
+    # drop duplicate titles; if the same title is both fake and real, drop it completely
     key = df["dataset"] + "|" + df["text"].str.lower()
     conflicting = df.groupby(key)["label"].transform("nunique") > 1
     df = df[~conflicting]
@@ -167,26 +99,16 @@ def load_fakenewsnet(data_dir: Path) -> pd.DataFrame:
 
     df["source"] = [website_of(u, i) for u, i in zip(df["news_url"], df["id"])]
     df["n_tweets"] = df["tweet_ids"].fillna("").map(lambda s: len(s.split()))
-    df = df.sort_values("id", kind="stable").reset_index(drop=True)   # same order every time
+    df = df.sort_values("id", kind="stable").reset_index(drop=True)
     return df[["id", "text", "label", "dataset", "source", "n_tweets"]]
 
 
-# =============================================================================
-# 3. TURNING TEXT INTO NUMBERS
-# =============================================================================
-# A Transformer can't read letters. We split each headline into TOKENS
-# (words and some punctuation) and give every known word a number.
-#
-#   "BREAKING: Obama to pay $400 million!"
-#   -> ['breaking', ':', 'obama', 'to', 'pay', '$', '400', 'million', '!']
-#   -> [   57,      9,    812,    4,   330,   41,   977,    229,     12 ]
-#
-# We keep ':' '!' '?' '"' '$' because fake headlines often use them
-# ("BREAKING:", "You won't believe ...!").
-# =============================================================================
+# ---------------------------------------------------------------- tokenizer
+
+# words + some punctuation that is common in fake titles ("BREAKING:", "!", "?")
 TOKEN_PATTERN = re.compile(r"[a-z0-9]+(?:'[a-z]+)?|[!?:\"$%]")
-PAD, UNK, MASK = 0, 1, 2                 # special token numbers
-SPECIALS = ["[PAD]", "[UNK]", "[MASK]"]  # [PAD] fills short headlines, [UNK] = unknown word
+PAD, UNK, MASK = 0, 1, 2
+SPECIALS = ["[PAD]", "[UNK]", "[MASK]"]
 
 
 def tokenize(text: str) -> list[str]:
@@ -194,24 +116,20 @@ def tokenize(text: str) -> list[str]:
 
 
 class Vocab:
-    """The word list: word <-> number. Built from the TRAINING headlines only."""
-
     def __init__(self, words: list[str]):
-        self.itos = list(words)                          # index -> word
-        self.stoi = {w: i for i, w in enumerate(self.itos)}  # word -> index
+        self.itos = list(words)
+        self.stoi = {w: i for i, w in enumerate(self.itos)}
 
     def __len__(self) -> int:
         return len(self.itos)
 
     @classmethod
     def build(cls, texts, min_freq: int = 2, max_size: int = 30000) -> "Vocab":
-        """Keep words seen at least `min_freq` times (rare words become [UNK])."""
         counts = Counter(tok for t in texts for tok in tokenize(t))
         words = [w for w, c in counts.most_common(max_size) if c >= min_freq]
         return cls(SPECIALS + words)
 
     def encode(self, texts, max_len: int) -> np.ndarray:
-        """Headlines -> a table of numbers, shape (n_headlines, max_len), padded with [PAD]."""
         ids = np.full((len(texts), max_len), PAD, dtype=np.int64)
         for i, text in enumerate(texts):
             tokens = tokenize(text)[:max_len]
@@ -221,9 +139,8 @@ class Vocab:
 
 @dataclass
 class TextData:
-    """Keeps the token numbers and the labels of a dataset together."""
-    ids: torch.Tensor     # (n, max_len)
-    y: torch.Tensor       # (n,)  1 = fake, 0 = real
+    ids: torch.Tensor
+    y: torch.Tensor
 
     def __len__(self) -> int:
         return self.ids.shape[0]
@@ -232,37 +149,24 @@ class TextData:
         idx = torch.as_tensor(np.asarray(idx), dtype=torch.long, device=self.ids.device)
         return TextData(self.ids[idx], self.y[idx])
 
-    def batch(self, start: int, end: int) -> "TextData":
-        return TextData(self.ids[start:end], self.y[start:end])
-
 
 def trim(ids: torch.Tensor) -> torch.Tensor:
-    """Cut off columns that are padding in every row -> faster."""
+    # remove padding columns at the end of a batch (faster)
     longest = int((ids != PAD).sum(1).max().item()) if len(ids) else 1
     return ids[:, :max(longest, 1)]
 
 
 def mask_words(ids: torch.Tensor, rate: float, generator=None) -> torch.Tensor:
-    """Hide a random `rate` fraction of the real words by replacing them with [MASK]."""
     if rate <= 0:
         return ids
     hide = (torch.rand(ids.shape, generator=generator) < rate).to(ids.device) & (ids != PAD)
     return ids.masked_fill(hide, MASK)
 
 
-# =============================================================================
-# 4. THE MODEL
-# =============================================================================
-#
-#   headline tokens        embeddings + position      Transformer layers      prediction
-#   [CLS] breaking : ...  ->  one vector per token  ->  attention       ->  read CLS -> fake / real
-#
-# * Each word number is turned into a vector (embedding).
-# * A position vector is added, so the model knows the word ORDER.
-# * [CLS] is an extra "summary" token; we make the prediction from it.
-# =============================================================================
+# ---------------------------------------------------------------- model
+
 class Block(nn.Module):
-    """One Transformer layer: attention + a small feed-forward network."""
+    """Pre-norm transformer block. Can keep its attention weights for explain.py."""
 
     def __init__(self, d: int, heads: int, dropout: float, ff_mult: int):
         super().__init__()
@@ -271,49 +175,48 @@ class Block(nn.Module):
         self.ff = nn.Sequential(nn.Linear(d, d * ff_mult), nn.GELU(), nn.Dropout(dropout),
                                 nn.Linear(d * ff_mult, d))
         self.drop = nn.Dropout(dropout)
-        self.store_attn = False                  # explain.py switches this on
+        self.store_attn = False
         self.last_attn: torch.Tensor | None = None
 
     def forward(self, x: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
         h = self.ln1(x)
-        # key_padding_mask: padding tokens can't be looked at
         a, w = self.attn(h, h, h, key_padding_mask=pad_mask,
                          need_weights=self.store_attn, average_attn_weights=False)
         if self.store_attn:
-            self.last_attn = w.detach()          # (batch, heads, tokens, tokens)
-        x = x + self.drop(a)                     # residual connection: add, don't replace
+            self.last_attn = w.detach()
+        x = x + self.drop(a)
         return x + self.drop(self.ff(self.ln2(x)))
 
 
 class NewsTransformer(nn.Module):
+    """Token + position embeddings, a [CLS] token, transformer blocks, linear head on [CLS]."""
+
     def __init__(self, vocab_size: int, max_len: int, n_out: int = 2, d_model: int = 128,
                  n_heads: int = 4, n_layers: int = 2, dropout: float = 0.1, ff_mult: int = 2):
         super().__init__()
         self.tok = nn.Embedding(vocab_size, d_model, padding_idx=PAD)
-        self.pos = nn.Parameter(torch.randn(1, max_len + 1, d_model) * 0.02)   # +1 for [CLS]
+        self.pos = nn.Parameter(torch.randn(1, max_len + 1, d_model) * 0.02)
         self.cls = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
         self.emb_drop = nn.Dropout(dropout)
         self.blocks = nn.ModuleList(Block(d_model, n_heads, dropout, ff_mult) for _ in range(n_layers))
         self.norm = nn.LayerNorm(d_model)
-        self.head = nn.Linear(d_model, n_out)    # 2 outputs: score for "real", score for "fake"
+        self.head = nn.Linear(d_model, n_out)
 
     def embed(self, ids: torch.Tensor) -> torch.Tensor:
-        """Step 1: token numbers -> word vectors."""
         return self.tok(ids)
 
     def forward_embeddings(self, emb: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
-        """Step 2: word vectors -> prediction. (explain.py uses this step directly.)"""
+        # separate from forward() so integrated gradients can work on the embeddings
         b, length, _ = emb.shape
         x = torch.cat([self.cls.expand(b, -1, -1), emb], 1) + self.pos[:, :length + 1]
         x = self.emb_drop(x)
         cls_pad = torch.zeros(b, 1, dtype=torch.bool, device=pad_mask.device)
-        pad_full = torch.cat([cls_pad, pad_mask], 1)       # [CLS] is never padding
+        pad_full = torch.cat([cls_pad, pad_mask], 1)
         for blk in self.blocks:
             x = blk(x, pad_full)
         return self.head(self.norm(x[:, 0]))
 
     def forward(self, ids: torch.Tensor) -> torch.Tensor:
-        """Both steps. This runs when you call model(ids)."""
         return self.forward_embeddings(self.embed(ids), ids == PAD)
 
     def set_store_attention(self, on: bool) -> None:
@@ -323,20 +226,18 @@ class NewsTransformer(nn.Module):
 
 
 def build_model(cfg: dict) -> NewsTransformer:
-    """Create a model from a settings dictionary (also used by explain.py)."""
     return NewsTransformer(cfg["vocab_size"], cfg["max_len"], 2, cfg["d_model"],
                            cfg["n_heads"], cfg["n_layers"], cfg["dropout"], cfg["ff_mult"])
 
 
-# =============================================================================
-# 5. TRAINING AND TESTING
-# =============================================================================
+# ---------------------------------------------------------------- training / evaluation
+
 @torch.no_grad()
 def predict_proba(model: nn.Module, data: TextData, batch_size: int = 512,
                   mask_rate: float = 0.0, seed: int = 0) -> np.ndarray:
-    """Probability that each headline is FAKE (optionally with some words hidden)."""
-    model.eval()                                  # turns off dropout
-    gen = torch.Generator().manual_seed(seed)     # same hidden words every time -> fair comparison
+    """Returns P(fake) for every headline. mask_rate hides that share of words."""
+    model.eval()
+    gen = torch.Generator().manual_seed(seed)  # same masked words for every model
     probs = []
     for start in range(0, len(data), batch_size):
         ids = trim(data.ids[start:start + batch_size])
@@ -346,15 +247,7 @@ def predict_proba(model: nn.Module, data: TextData, batch_size: int = 512,
 
 
 def compute_metrics(prob_fake: np.ndarray, y: np.ndarray) -> dict:
-    """Scores (all: higher = better, 1.0 = perfect).
-
-    accuracy        share of headlines classified correctly. Misleading when
-                    classes are unbalanced (GossipCop is ~75 % real!).
-    macro_f1        average F1 of the fake and the real class -> our MAIN score.
-    roc_auc         how well fake news is ranked above real news (0.5 = guessing).
-    fake_precision  of the headlines flagged as fake, how many really are fake.
-    fake_recall     of all fake headlines, how many we caught.
-    """
+    # macro-F1 is the main metric because the classes are unbalanced
     pred = (prob_fake >= 0.5).astype(int)
     m = {"accuracy": accuracy_score(y, pred),
          "macro_f1": f1_score(y, pred, average="macro", zero_division=0),
@@ -362,40 +255,33 @@ def compute_metrics(prob_fake: np.ndarray, y: np.ndarray) -> dict:
          "fake_recall": recall_score(y, pred, pos_label=1, zero_division=0)}
     try:
         m["roc_auc"] = roc_auc_score(y, prob_fake)
-    except ValueError:                            # only one class in the test set
+    except ValueError:  # only one class in y
         m["roc_auc"] = float("nan")
     return m
 
 
 def class_weights(y: torch.Tensor) -> torch.Tensor:
-    """Give the rarer class (usually fake) more weight, so the model doesn't
-    just say 'real' every time."""
     counts = torch.bincount(y, minlength=2).float().clamp(min=1)
     return (counts.sum() / (2 * counts)).to(y.device)
 
 
 def train_model(model: nn.Module, train: TextData, val: TextData, args, mask_rate: float):
-    """Train with mini-batches and EARLY STOPPING.
-
-    One EPOCH = one pass over all training headlines. After each epoch we
-    measure the loss on the VALIDATION headlines; if it hasn't improved for
-    `patience` epochs we stop and keep the best model (prevents overfitting).
-    """
+    """AdamW with early stopping on the weighted validation loss."""
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     weights = class_weights(train.y)
     best_loss, best_state, best_epoch, bad_epochs = float("inf"), None, 0, 0
 
     for epoch in range(1, args.epochs + 1):
-        model.train()                             # turns dropout on
-        order = torch.randperm(len(train))        # shuffle every epoch
+        model.train()
+        order = torch.randperm(len(train))
         for start in range(0, len(train), args.batch_size):
             b = train.subset(order[start:start + args.batch_size].numpy())
-            ids = mask_words(trim(b.ids), mask_rate)   # 'masked' experiment: hide random words
+            ids = mask_words(trim(b.ids), mask_rate)
             loss = F.cross_entropy(model(ids), b.y, weight=weights)
-            optimizer.zero_grad(set_to_none=True)  # 1. clear old gradients
-            loss.backward()                        # 2. compute new gradients
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            optimizer.step()                       # 3. update the weights
+            optimizer.step()
 
         p = torch.tensor(predict_proba(model, val), device=val.y.device).clamp(1e-6, 1 - 1e-6)
         val_loss = F.nll_loss(torch.stack([1 - p, p], 1).log(), val.y, weight=weights).item()
@@ -405,29 +291,21 @@ def train_model(model: nn.Module, train: TextData, val: TextData, args, mask_rat
         else:
             bad_epochs += 1
             if bad_epochs >= args.patience:
-                break                              # early stopping
+                break
     if best_state is not None:
-        model.load_state_dict(best_state)          # go back to the best epoch
+        model.load_state_dict(best_state)
     return model, best_epoch
 
 
-# =============================================================================
-# 6. SPLITTING THE DATA FOR EACH EXPERIMENT
-# =============================================================================
-#   train       headlines the model learns from
-#   validation  headlines used to decide when to stop training
-#   test        headlines kept aside until the end for the final score
-# =============================================================================
+# ---------------------------------------------------------------- splits
+
 def random_split(idx: np.ndarray, held_out: float, seed: int, strata: np.ndarray):
-    """Random split that keeps the same mix of fake/real and politics/gossip on both sides."""
     return train_test_split(idx, test_size=held_out, random_state=seed, stratify=strata[idx])
 
 
 def website_split(idx: np.ndarray, held_out: float, seed: int, sources: np.ndarray):
-    """Put whole WEBSITES aside until about `held_out` of the rows are held out.
-
-    Very big websites are skipped, so one site can't fill the whole test set.
-    """
+    """Hold out whole websites until ~held_out of the rows are reached.
+    Websites that would overshoot the target too much are skipped."""
     rng = np.random.default_rng(seed)
     sizes = pd.Series(sources[idx]).value_counts()
     sites = sizes.index.to_numpy().copy()
@@ -444,10 +322,10 @@ def website_split(idx: np.ndarray, held_out: float, seed: int, sources: np.ndarr
 
 
 def make_splits(df: pd.DataFrame, exp: str, args, seed: int):
-    """Return a list of (fold_name, train_rows, val_rows, test_rows)."""
+    """Returns a list of (fold_name, train_idx, val_idx, test_idx)."""
     idx = np.arange(len(df))
     strata = (df["dataset"] + "_" + df["label"].astype(str)).to_numpy()
-    val_share = args.val_size / (1 - args.test_size)      # val size as a share of what's left
+    val_share = args.val_size / (1 - args.test_size)
 
     if exp in ("random", "masked"):
         rest, test = random_split(idx, args.test_size, seed, strata)
@@ -471,14 +349,9 @@ def make_splits(df: pd.DataFrame, exp: str, args, seed: int):
     raise ValueError(f"Unknown experiment: {exp}")
 
 
-# =============================================================================
-# 7. THE BASELINE: TF-IDF + LOGISTIC REGRESSION
-# =============================================================================
-def run_baseline(df: pd.DataFrame, train_rows, test_rows, seed: int) -> dict:
-    """Counts words and word pairs (TF-IDF) and fits a linear model on them.
+# ---------------------------------------------------------------- baseline
 
-    It can't understand word order or context - only which words appear.
-    """
+def run_baseline(df: pd.DataFrame, train_rows, test_rows, seed: int) -> dict:
     vectorizer = TfidfVectorizer(tokenizer=tokenize, token_pattern=None, lowercase=False,
                                  ngram_range=(1, 2), min_df=2, sublinear_tf=True)
     x_train = vectorizer.fit_transform(df["text"].iloc[train_rows])
@@ -488,38 +361,33 @@ def run_baseline(df: pd.DataFrame, train_rows, test_rows, seed: int) -> dict:
     return compute_metrics(clf.predict_proba(x_test)[:, 1], df["label"].iloc[test_rows].to_numpy())
 
 
-# =============================================================================
-# 8. MAIN PROGRAM
-# =============================================================================
+# ---------------------------------------------------------------- main
+
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    g = p.add_argument_group("data and experiments")
-    g.add_argument("--data-dir", type=Path, default=Path("data/raw"), help="folder with the 4 FakeNewsNet CSVs")
-    g.add_argument("--experiments", nargs="+", choices=EXPERIMENTS, default=list(EXPERIMENTS))
-    g.add_argument("--seeds", nargs="+", type=int, default=[42])
-    g.add_argument("--save-model", type=Path, nargs="?", const=Path("models"), default=None,
-                   help="folder to save one model file per run")
-    g.add_argument("--results-dir", type=Path, default=Path("results"))
-    g.add_argument("--test-size", type=float, default=0.2, help="share of headlines for testing")
-    g.add_argument("--val-size", type=float, default=0.15, help="share of headlines for validation")
-    g.add_argument("--mask-rate", type=float, default=0.25, help="share of words hidden in 'masked'")
-    g.add_argument("--no-baseline", action="store_true", help="skip the TF-IDF baseline")
-    g.add_argument("--quick", action="store_true", help="fast trial run: few epochs")
-
-    g = p.add_argument_group("model and training")
-    g.add_argument("--max-len", type=int, default=40, help="max words per headline")
-    g.add_argument("--min-freq", type=int, default=2, help="words rarer than this become [UNK]")
-    g.add_argument("--epochs", type=int, default=30)
-    g.add_argument("--patience", type=int, default=4, help="stop after this many epochs without improvement")
-    g.add_argument("--batch-size", type=int, default=128)
-    g.add_argument("--lr", type=float, default=5e-4, help="learning rate")
-    g.add_argument("--weight-decay", type=float, default=0.01)
-    g.add_argument("--d-model", type=int, default=128, help="size of each word vector")
-    g.add_argument("--n-heads", type=int, default=4, help="attention heads per layer")
-    g.add_argument("--n-layers", type=int, default=2, help="number of Transformer layers")
-    g.add_argument("--ff-mult", type=int, default=2)
-    g.add_argument("--dropout", type=float, default=0.1)
-    g.add_argument("--device", default="auto", help="auto, cpu or cuda")
+    p.add_argument("--data-dir", type=Path, default=Path("data/raw"))
+    p.add_argument("--experiments", nargs="+", choices=EXPERIMENTS, default=list(EXPERIMENTS))
+    p.add_argument("--seeds", nargs="+", type=int, default=[42])
+    p.add_argument("--save-model", type=Path, nargs="?", const=Path("models"), default=None)
+    p.add_argument("--results-dir", type=Path, default=Path("results"))
+    p.add_argument("--test-size", type=float, default=0.2)
+    p.add_argument("--val-size", type=float, default=0.15)
+    p.add_argument("--mask-rate", type=float, default=0.25, help="word masking rate for 'masked'")
+    p.add_argument("--no-baseline", action="store_true")
+    p.add_argument("--quick", action="store_true", help="few epochs, for testing")
+    p.add_argument("--max-len", type=int, default=40)
+    p.add_argument("--min-freq", type=int, default=2)
+    p.add_argument("--epochs", type=int, default=30)
+    p.add_argument("--patience", type=int, default=4)
+    p.add_argument("--batch-size", type=int, default=128)
+    p.add_argument("--lr", type=float, default=5e-4)
+    p.add_argument("--weight-decay", type=float, default=0.01)
+    p.add_argument("--d-model", type=int, default=128)
+    p.add_argument("--n-heads", type=int, default=4)
+    p.add_argument("--n-layers", type=int, default=2)
+    p.add_argument("--ff-mult", type=int, default=2)
+    p.add_argument("--dropout", type=float, default=0.1)
+    p.add_argument("--device", default="auto")
     args = p.parse_args()
     if args.quick:
         args.epochs, args.patience = 4, 2
@@ -527,10 +395,10 @@ def parse_args():
 
 
 def describe_data(df: pd.DataFrame, out_dir: Path) -> None:
-    """Print and save a short description of the dataset (useful for the report)."""
     table = (df.groupby("dataset")
                .agg(headlines=("label", "size"), fake=("label", "sum"),
-                    websites=("source", "nunique"), median_words=("text", lambda s: s.map(lambda t: len(tokenize(t))).median()),
+                    websites=("source", "nunique"),
+                    median_words=("text", lambda s: s.map(lambda t: len(tokenize(t))).median()),
                     median_tweets=("n_tweets", "median"))
                .reset_index())
     table["fake_share"] = (table["fake"] / table["headlines"]).round(3)
@@ -561,13 +429,12 @@ def main():
                         "n_val": len(val_rows), "n_test": len(test_rows),
                         "test_fake_share": round(float(labels[test_rows].mean()), 3)}
 
-                # -- the vocabulary comes from the TRAINING headlines only (no peeking at the test set)
+                # vocab from training titles only
                 vocab = Vocab.build(df["text"].iloc[train_rows], min_freq=args.min_freq)
                 ids = torch.tensor(vocab.encode(df["text"].tolist(), args.max_len), device=device)
                 data = TextData(ids, torch.tensor(labels, device=device))
                 train, val, test = data.subset(train_rows), data.subset(val_rows), data.subset(test_rows)
 
-                # -- build and train a fresh Transformer
                 cfg = {"vocab_size": len(vocab), "max_len": args.max_len, "d_model": args.d_model,
                        "n_heads": args.n_heads, "n_layers": args.n_layers,
                        "dropout": args.dropout, "ff_mult": args.ff_mult}
@@ -575,7 +442,7 @@ def main():
                 train_mask_rate = args.mask_rate if exp == "masked" else 0.0
                 model, best_epoch = train_model(model, train, val, args, train_mask_rate)
 
-                # -- test it: clean, then with more and more words hidden
+                # evaluate on clean titles and with some words masked
                 run_metrics = {}
                 for rate in EVAL_MASK_RATES:
                     m = compute_metrics(predict_proba(model, test, mask_rate=rate, seed=seed),
@@ -584,7 +451,6 @@ def main():
                     rows.append({"model": "transformer", **info, "eval_mask_rate": rate, **m,
                                  "best_epoch": best_epoch})
 
-                # -- the baseline on exactly the same split
                 baseline_f1 = ""
                 if not args.no_baseline:
                     b = run_baseline(df, train_rows, test_rows, seed)
@@ -597,7 +463,6 @@ def main():
                       f"fake P/R={c['fake_precision']:.2f}/{c['fake_recall']:.2f}{baseline_f1}  "
                       f"({time.time() - start_time:.0f}s)")
 
-                # -- save everything explain.py needs
                 if args.save_model:
                     name = safe_name("_".join(x for x in (exp, f"seed{seed}", fold.replace("->", "-to-")) if x))
                     torch.save({
@@ -612,7 +477,6 @@ def main():
 
 
 def report(runs: pd.DataFrame, args) -> None:
-    """Save the result tables and print a readable summary."""
     runs["setting"] = (runs["experiment"] + " " + runs["fold"]).str.strip()
     runs.to_csv(args.results_dir / "transformer_runs.csv", index=False)
     metrics = ["macro_f1", "roc_auc", "accuracy", "fake_precision", "fake_recall"]
@@ -625,7 +489,7 @@ def report(runs: pd.DataFrame, args) -> None:
 
     clean = summary[summary["eval_mask_rate"] == 0.0]
     settings = list(dict.fromkeys(runs["setting"]))
-    print("\n=== RESULT 1: test scores (mean ± std over seeds) ===")
+    print("\n=== Test scores (mean ± std over seeds) ===")
     print(f"  {'setting':32s} {'Transformer macro-F1':>21s} {'AUC':>7s}   {'Baseline macro-F1':>18s} {'AUC':>7s}")
     for s in settings:
         line = f"  {s:32s}"
@@ -637,19 +501,15 @@ def report(runs: pd.DataFrame, args) -> None:
         print(line)
 
     t = summary[summary["model"] == "transformer"]
-    print("\n=== RESULT 2: Transformer macro-F1 when part of the words are hidden ===")
-    print("    (columns = share of words hidden; a slower drop = a more robust model)")
+    print("\n=== Transformer macro-F1 with masked test words ===")
     print(t.pivot(index="setting", columns="eval_mask_rate", values="macro_f1_mean")
           .loc[settings].round(3).to_string())
 
     tc = t[t["eval_mask_rate"] == 0.0].set_index("setting")["macro_f1_mean"]
     if {"random", "grouped"} <= set(tc.index):
-        print(f"\n=== RESULT 3: source leakage ===\n    macro-F1 random {tc['random']:.3f} -> grouped by website "
-              f"{tc['grouped']:.3f}  (drop {tc['random'] - tc['grouped']:+.3f})\n"
-              "    A big drop means part of the 'random' score came from recognising websites.")
-    print(f"\nTables saved in {args.results_dir}/"
-          + (f", models in {args.save_model}/ -> next: python src/explain.py --transformer-dir {args.save_model}"
-             if args.save_model else ""))
+        print(f"\n=== Source leakage ===\n  random {tc['random']:.3f} -> grouped {tc['grouped']:.3f}  "
+              f"(drop {tc['random'] - tc['grouped']:+.3f})")
+    print(f"\nSaved results to {args.results_dir}/" + (f", models to {args.save_model}/" if args.save_model else ""))
 
 
 if __name__ == "__main__":
